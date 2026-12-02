@@ -1,0 +1,118 @@
+# 港区环保组 · 风向分布 API 试跑请求（VS Code REST Client / JetBrains HTTP Client）
+# 先启动：docker compose up --build -d  或  python3 -m uvicorn app.main:app --port 8000
+@base = http://127.0.0.1:8000
+@station = MG-01
+@month = 2026-11
+# 2026-11-15T08:00:00Z 的 UTC 秒（可用 `date -u -d '2026-11-15 08:00:00' +%s` 得到）
+@h = 1794729600
+
+### 健康检查
+GET {{base}}/healthz
+
+### 箱几何规则
+GET {{base}}/api/meta/binning
+
+### 注册测点
+POST {{base}}/api/stations
+Content-Type: application/json
+
+{
+  "id": "{{station}}",
+  "name": "港区风向标-01",
+  "location": "港区芝浦"
+}
+
+### 测点列表
+GET {{base}}/api/stations
+
+### 单条报送
+POST {{base}}/api/readings
+Content-Type: application/json
+
+{
+  "station_id": "{{station}}",
+  "ts_utc": {{h}},
+  "direction": 0
+}
+
+### 成批报送（两种 station 写法；同点同秒异值会整批 409）
+POST {{base}}/api/reports
+Content-Type: application/json
+
+{
+  "readings": [
+    {"station_id": "{{station}}", "ts_utc": {{h}} + 10, "direction": 0},
+    {"station_id": "{{station}}", "ts_utc": {{h}} + 20, "direction": 11},
+    {"station_id": "{{station}}", "ts_utc": {{h}} + 30, "direction": 12},
+    {"station_id": "{{station}}", "ts_utc": {{h}} + 50, "direction": 200},
+    {"station_id": "{{station}}", "ts_utc": {{h}} + 3600, "direction": 90}
+  ]
+}
+
+### 同值重报（duplicates=1）
+POST {{base}}/api/reports
+Content-Type: application/json
+
+{
+  "readings": [
+    {"station_id": "{{station}}", "ts_utc": {{h}} + 10, "direction": 0}
+  ]
+}
+
+### 异值冲突整批退回（期望 409 reading_conflict）
+POST {{base}}/api/reports
+Content-Type: application/json
+
+{
+  "readings": [
+    {"station_id": "{{station}}", "ts_utc": {{h}} + 10, "direction": 250},
+    {"station_id": "{{station}}", "ts_utc": {{h}} + 700, "direction": 7}
+  ]
+}
+
+### 供数：月 16 方位分布（查询只读 month_bins 聚合表）
+GET {{base}}/api/distributions/monthly?station_id={{station}}&month={{month}}
+
+### 供数（测点路径别名）
+GET {{base}}/api/stations/{{station}}/distributions/monthly?month={{month}}
+
+### 原始读数核对
+GET {{base}}/api/readings?station_id={{station}}&limit=50
+
+### 创建更正批次（preparing，不影响当前查询）
+POST {{base}}/api/correction-batches
+Content-Type: application/json
+
+{
+  "operator": "calibrator-wang",
+  "note": "风向标装偏：2026-11-15 08UTC 小时 +11°",
+  "items": [
+    {"station_id": "{{station}}", "hour": "2026-11-15T08:00:00Z", "offset_deg": 11}
+  ]
+}
+
+### 批次列表
+GET {{base}}/api/correction-batches
+
+### 批次详情（把 id 换成上一步返回的 CB-xxxxxxxxxxxx）
+GET {{base}}/api/correction-batches/CB-xxxxxxxxxxxx
+
+### 应用更正（整批偏角一同生效，重建月分布）
+POST {{base}}/api/correction-batches/CB-xxxxxxxxxxxx/apply
+
+### 更正失败/撤销
+POST {{base}}/api/correction-batches/CB-xxxxxxxxxxxx/abort
+Content-Type: application/json
+
+{ "reason": "校准凭证不足，更正失败" }
+
+### 便捷直连接口：建批并立即原子生效
+POST {{base}}/api/corrections
+Content-Type: application/json
+
+{
+  "operator": "calibrator-li",
+  "items": [
+    {"station_id": "{{station}}", "hour": "2026-11-15T09:00:00Z", "offset_deg": -5}
+  ]
+}
