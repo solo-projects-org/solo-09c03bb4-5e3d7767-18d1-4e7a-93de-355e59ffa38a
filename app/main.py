@@ -48,7 +48,9 @@ app = FastAPI(
         "- 正北 0°，顺时针 0~359° 整数；16 箱每箱 22.5°，正北居中，边界归顺时针侧。\n"
         "- 同点同秒同值重报只计一次；同点同秒异值整批退回。\n"
         "- 更正批次 preparing 期间查询沿用旧偏角；apply 整批生效并重建月聚合，"
-        "准备期间受理的读数按新偏角计入；失败回滚保留旧偏角与读数。"
+        "准备期间受理的读数按新偏角计入；失败回滚保留旧偏角与读数。\n"
+        "- POST /api/corrections 支持跨月一次更正：建批/偏角/各月计数单事务一起生效；"
+        "生效前失败不留批次（重启亦然），提交后回读失败也返回含批次号与各月重算条数的 201 回执。"
     ),
     lifespan=lifespan,
 )
@@ -274,7 +276,7 @@ def abort_correction_batch(batch_id: str, payload: AbortBatchIn | None = None) -
 @app.post(
     "/api/corrections",
     tags=["校准更正"],
-    summary="便捷接口：成批更正并立即原子生效（创建 + 应用）",
+    summary="便捷接口：跨月偏角一次提交，单事务原子生效并返回回执（批次号+各月重算条数）",
     status_code=201,
 )
 def submit_corrections(payload: CorrectionBatchIn) -> dict[str, Any]:

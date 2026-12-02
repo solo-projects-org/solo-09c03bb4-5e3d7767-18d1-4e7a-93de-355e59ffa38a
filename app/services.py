@@ -7,9 +7,15 @@
 2. 月箱聚合表 month_bins 是供数查询的唯一数据源，查询不读 readings。
    报送时按“当前已生效偏角”增量分箱。
 3. 更正批次为两阶段：create（preparing，不动 offsets/聚合）-> apply（单事务内
-   整批 upsert offsets 并按新偏角重建受影响测点-月份的聚合）。准备期间的报送
+   整批 upsert offsets 并按新偏角重建受影响测点-月份的聚合）。准备期间受理的读数
    仍按旧偏角增量入聚合；apply 时整月重建会把准备期间受理的读数一并按新偏角计入。
-   apply 任何失败都回滚：旧偏角与已受理读数均保留。abort 仅把批次置为 aborted。
+   apply 任何失败都回滚：旧偏角与已受理读数均保留，批次仍为 preparing，可重试或
+   abort。abort 仅把批次置为 aborted。
+4. 便捷入口 POST /api/corrections（可一次提交跨月偏角）走“单事务直更”：
+   批次落库（直接 applied）、offsets 生效、受影响月份重建全部在同一个事务内提交。
+   生效前任何一步失败 => 整事务回滚，本次不留任何批次（服务重启后也一样），
+   已受理读数继续按此前已生效的偏角统计；提交成功后即使批次回读暂时出错，也用
+   事务内已知数据按原格式返回成功回执（含批次号与各月重算条数）。
 """
 
 from __future__ import annotations
@@ -465,11 +471,52 @@ def rebuild_month_bins(conn, station_id: str, month: str) -> int:
     return reading_count
 
 
+def _apply_offsets_and_rebuild(
+    conn,
+    entries: list[tuple[str, int, int]],
+    applied_at: int,
+) -> list[dict[str, Any]]:
+    """在调用方已开启的写事务内执行更正生效核心：
+
+    1) 整批 upsert offsets（同一测点同一 UTC 小时以后写入的偏角为准）；
+    2) 对每个受影响的 (测点, UTC 月) 去重后从 readings 全量重建 month_bins，
+       提交前已受理的读数都会按“包含本批在内的当前偏角”各计一次。
+
+    返回各月重算条数列表，按 (station_id, month) 排序，结构与回执一致。
+    本函数不修改 correction_batches 状态，由调用方在同一事务内更新/插入。
+    """
+    affected: set[tuple[str, str]] = set()
+    for station_id, hour_ts, offset_deg in entries:
+        conn.execute(
+            """
+            INSERT INTO offsets (station_id, hour_ts, offset_deg, updated_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(station_id, hour_ts) DO UPDATE SET
+                offset_deg = excluded.offset_deg,
+                updated_at = excluded.updated_at
+            """,
+            (station_id, hour_ts, int(offset_deg), applied_at),
+        )
+        affected.add((station_id, domain.month_key_from_ts(hour_ts)))
+
+    rebuilt_months: list[dict[str, Any]] = []
+    for station_id, month in sorted(affected):
+        n = rebuild_month_bins(conn, station_id, month)
+        rebuilt_months.append({
+            "station_id": station_id,
+            "month": month,
+            "readings_rebuilt": n,
+        })
+    return rebuilt_months
+
+
 def apply_correction_batch(batch_id: str) -> dict[str, Any]:
-    """原子应用整批偏角并重建受影响月份。
+    """原子应用整批偏角并重建受影响月份（两步流程的 apply 阶段）。
 
     成功：offsets 整批生效、聚合按新偏角重建（含准备期间受理的读数）、批次 applied。
-    失败：事务回滚，旧 offsets 与已受理 readings/聚合全部保留，批次仍为 preparing。
+    失败：事务回滚，旧 offsets 与已受理 readings/聚合全部保留，批次仍为 preparing，
+    可稍后重试 apply 或 abort——历史上由旧版 /api/corrections 留下的 preparing
+    批次也走同一条路径，可独立处理。
     """
     rebuilt_months: list[dict[str, Any]] = []
     with db.write_lock:
@@ -493,34 +540,13 @@ def apply_correction_batch(batch_id: str) -> dict[str, Any]:
                 "WHERE batch_id = ?",
                 (batch_id,),
             ).fetchall()
+            entries = [
+                (item["station_id"], int(item["hour_ts"]), int(item["offset_deg"]))
+                for item in items
+            ]
 
             applied_at = _now()
-            affected: set[tuple[str, str]] = set()
-            for item in items:
-                conn.execute(
-                    """
-                    INSERT INTO offsets (station_id, hour_ts, offset_deg, updated_at)
-                    VALUES (?, ?, ?, ?)
-                    ON CONFLICT(station_id, hour_ts) DO UPDATE SET
-                        offset_deg = excluded.offset_deg,
-                        updated_at = excluded.updated_at
-                    """,
-                    (item["station_id"], item["hour_ts"],
-                     int(item["offset_deg"]), applied_at),
-                )
-                affected.add((
-                    item["station_id"],
-                    domain.month_key_from_ts(int(item["hour_ts"])),
-                ))
-
-            # 同一测点同月可能有多条小时更正，去重后只重建一次。
-            for station_id, month in sorted(affected):
-                n = rebuild_month_bins(conn, station_id, month)
-                rebuilt_months.append({
-                    "station_id": station_id,
-                    "month": month,
-                    "readings_rebuilt": n,
-                })
+            rebuilt_months = _apply_offsets_and_rebuild(conn, entries, applied_at)
 
             conn.execute(
                 "UPDATE correction_batches SET status = 'applied', applied_at = ?, "
@@ -577,7 +603,127 @@ def abort_correction_batch(batch_id: str, reason: str = "") -> dict[str, Any]:
     return get_batch(batch_id)
 
 
+def _direct_receipt(
+    *,
+    batch_id: str,
+    data: CorrectionBatchIn,
+    normalized: list[tuple[str, int, int]],
+    created_at: int,
+    applied_at: int,
+    rebuilt_months: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """组装与两步 apply 响应同构的成功回执（不依赖提交后的回读）。"""
+    return {
+        "id": batch_id,
+        "operator": data.operator,
+        "note": data.note,
+        "status": "applied",
+        "item_count": len(normalized),
+        "created_at": created_at,
+        "applied_at": applied_at,
+        "aborted_at": None,
+        "error": "",
+        "items": [
+            {"station_id": station_id, "hour_ts": hour_ts, "offset_deg": offset_deg}
+            for station_id, hour_ts, offset_deg in normalized
+        ],
+        "rebuilt_months": rebuilt_months,
+    }
+
+
 def submit_correction_directly(data: CorrectionBatchIn) -> dict[str, Any]:
-    """便捷接口：建批并立即原子应用（等价 create + apply）。"""
-    batch = create_correction_batch(data)
-    return apply_correction_batch(batch["id"])
+    """便捷接口 POST /api/corrections：跨月偏角一次提交、单事务原子生效。
+
+    修复旧实现“先 create 提交 preparing 批次、再独立事务 apply”的入口缺陷：
+    旧路径下后一个月重建失败时，apply 回滚但此前已提交的 preparing 批次会残留在
+    列表中；而 apply 提交成功后的回读（get_batch）若出错，客户端又会收到失败并
+    重试，造成重复批次。
+
+    现在建批/条目/偏角/重建/置 applied 全部在一个 ``BEGIN IMMEDIATE`` 事务内：
+    - 生效前失败（测点不存在、批内冲突偏角之外的任何重建/数据库错误等）=>
+      ROLLBACK，批次与条目从未提交，列表里不留新批次，重启后同样不存在；
+      offsets 与 month_bins 保持本请求之前的已生效状态，已受理读数继续按旧的
+      已生效偏角统计；调用方修正后可原样重试本请求。
+    - 成功 => 批次、偏角、各受影响月份计数一起生效；生效前已受理读数在整月重建中
+      按新偏角各计一次；同一 (测点, UTC 小时) 以最后成功提交的偏角为准。
+    - 提交后优先回读批次返回标准回执；若回读暂时失败，返回事务内组装的同构回执
+      （含批次号 id 与 rebuilt_months 各月重算条数），HTTP 仍是 201 成功。
+    """
+    normalized = _normalize_items(data.items)
+    batch_id = "CB-" + uuid.uuid4().hex[:12].upper()
+    created_at = _now()
+    applied_at = created_at
+    rebuilt_months: list[dict[str, Any]] = []
+
+    with db.write_lock:
+        conn = db.connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            # 与 create_correction_batch 一致：测点必须已存在（报送可自动建档）。
+            for station_id, _hour_ts, _offset in normalized:
+                _require_station(conn, station_id)
+
+            # 直更批次直接以 applied 落库：外部连接在提交前看不到该批次，
+            # 提交后看到的就是“批次 + 偏角 + 重建计数”全部就绪的最终状态。
+            conn.execute(
+                """
+                INSERT INTO correction_batches
+                    (id, operator, note, status, item_count, created_at,
+                     applied_at, aborted_at, error)
+                VALUES (?, ?, ?, 'applied', ?, ?, ?, NULL, '')
+                """,
+                (batch_id, data.operator, data.note, len(normalized),
+                 created_at, applied_at),
+            )
+            conn.executemany(
+                """
+                INSERT INTO correction_items (batch_id, station_id, hour_ts, offset_deg)
+                VALUES (?, ?, ?, ?)
+                """,
+                [(batch_id, sid, hour_ts, offset)
+                 for sid, hour_ts, offset in normalized],
+            )
+            rebuilt_months = _apply_offsets_and_rebuild(conn, normalized, applied_at)
+
+            conn.commit()
+        except Exception as exc:
+            conn.rollback()
+            if isinstance(exc, AppError):
+                log.warning("direct correction rejected before commit: %s [%s]",
+                            batch_id, exc.code)
+            else:
+                log.exception(
+                    "direct correction failed before commit, whole transaction "
+                    "rolled back (no batch left): %s", batch_id,
+                )
+            raise
+        finally:
+            conn.close()
+
+    log.info(
+        "direct correction committed: %s items=%d rebuilt_months=%s operator=%s",
+        batch_id, len(normalized), rebuilt_months, data.operator,
+    )
+
+    receipt = _direct_receipt(
+        batch_id=batch_id,
+        data=data,
+        normalized=normalized,
+        created_at=created_at,
+        applied_at=applied_at,
+        rebuilt_months=rebuilt_months,
+    )
+
+    # 成功提交后回读一次，返回与两步 apply 完全同构的持久化回执。回读失败只说明
+    # “暂时查不了批次”，更正本身已经生效；此时退回事务内回执，保证客户端拿到
+    # 批次号与各月重算条数，不会误判失败而重试。
+    try:
+        result = get_batch(batch_id)
+    except Exception:
+        log.exception(
+            "direct correction %s committed but batch read-back failed; "
+            "returning in-transaction receipt", batch_id,
+        )
+        return receipt
+    result["rebuilt_months"] = rebuilt_months
+    return result

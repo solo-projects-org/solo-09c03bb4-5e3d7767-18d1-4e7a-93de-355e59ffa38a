@@ -97,5 +97,59 @@ curl -sS "${BASE_URL}/api/correction-batches" | pp
 curl -sS "${BASE_URL}/api/readings?station_id=${STATION}&limit=20" | pp
 curl -sS "${BASE_URL}/api/meta/binning" | pp
 
+# --------------------------------------------------------------------------- #
+# 13. 跨月一次更正（POST /api/corrections 单事务直更，修复入口）
+#     同一个请求里带 2026-11 与 2026-12 两个 UTC 小时的偏角：
+#     成功回执直接包含批次号 id 与 rebuilt_months（各月重算条数）；
+#     生效前失败会整体回滚、列表不留新批次；提交后即使回读批次失败，
+#     接口也按同一格式返回 201 成功回执。
+# --------------------------------------------------------------------------- #
+XM="MG-XM"
+H_NOV="$(date -u -d '2026-11-15 08:00:00' +%s 2>/dev/null || echo 1794729600)"
+H_DEC="$(date -u -d '2026-12-15 08:00:00' +%s 2>/dev/null || echo 1797321600)"
+
+step "13a. 注册跨月演示测点 ${XM}，并在 11/12 月各报一条 0° 读数"
+curl -sS -X POST "${BASE_URL}/api/stations" -H 'Content-Type: application/json' \
+  -d "{\"id\":\"${XM}\",\"name\":\"跨月校准演示点\",\"location\":\"港区\"}" | pp
+curl -sS -X POST "${BASE_URL}/api/reports" -H 'Content-Type: application/json' \
+  -d "{\"readings\":[
+        {\"station_id\":\"${XM}\",\"ts_utc\":$((H_NOV+10)),\"direction\":0},
+        {\"station_id\":\"${XM}\",\"ts_utc\":$((H_DEC+10)),\"direction\":0}
+      ]}" | pp
+
+step "13b. 一次提交跨 2026-11 / 2026-12 的偏角（11 月 +22°、12 月 +30°；成功 HTTP 201）"
+DIRECT="$(curl -sS -X POST "${BASE_URL}/api/corrections" \
+  -H 'Content-Type: application/json' \
+  -d "{\"operator\":\"calibrator-cross\",\"note\":\"跨月一次更正\",
+       \"items\":[
+         {\"station_id\":\"${XM}\",\"hour\":\"2026-11-15T08:00:00Z\",\"offset_deg\":22},
+         {\"station_id\":\"${XM}\",\"hour\":\"2026-12-15T08:00:00Z\",\"offset_deg\":30}
+       ]}")"
+echo "$DIRECT" | pp
+DIRECT_BID="$(printf '%s' "$DIRECT" | python3 -c 'import sys,json;print(json.load(sys.stdin)["id"])' 2>/dev/null || true)"
+echo "直更批次号 = ${DIRECT_BID:-<见上方回执 id>}；回执 rebuilt_months 应含两个月、各 readings_rebuilt=1"
+
+step "13c. 核对两个月分布：0+22=22 -> bin1；0+30=30 -> bin1"
+curl -sS "${BASE_URL}/api/distributions/monthly?station_id=${XM}&month=2026-11" | pp
+curl -sS "${BASE_URL}/api/distributions/monthly?station_id=${XM}&month=2026-12" | pp
+
+step "13d. 批次列表：直更批次为 applied，且没有本次残留的 preparing 批次"
+curl -sS "${BASE_URL}/api/correction-batches" | pp
+curl -sS "${BASE_URL}/api/correction-batches?status=preparing" | pp
+
+step "14. 原有两步更正的待处理批次仍可独立处理（建 preparing -> apply）"
+LEG="$(curl -sS -X POST "${BASE_URL}/api/correction-batches" -H 'Content-Type: application/json' \
+  -d "{\"operator\":\"calibrator-wang\",\"note\":\"两步流程跨月批次\",
+       \"items\":[
+         {\"station_id\":\"${XM}\",\"hour\":\"2026-11-16T08:00:00Z\",\"offset_deg\":-5},
+         {\"station_id\":\"${XM}\",\"hour\":\"2026-12-16T08:00:00Z\",\"offset_deg\":-15}
+       ]}")"
+echo "$LEG" | pp
+LEG_BID="$(printf '%s' "$LEG" | python3 -c 'import sys,json;print(json.load(sys.stdin)["id"])' 2>/dev/null || true)"
+if [ -n "$LEG_BID" ]; then
+  curl -sS -X POST "${BASE_URL}/api/correction-batches/${LEG_BID}/apply" | pp
+fi
+
 echo
 echo "走查完成。完整带断言的自测请运行：python3 scripts/demo_flow.py"
+echo "跨月直更故障注入回归（pytest）：python3 -m pytest tests/test_corrections_direct.py -v"

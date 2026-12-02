@@ -116,3 +116,47 @@ Content-Type: application/json
     {"station_id": "{{station}}", "hour": "2026-11-15T09:00:00Z", "offset_deg": -5}
   ]
 }
+
+### 跨月一次更正（修复后的 /api/corrections：单事务原子生效）
+### 成功回执含 id（批次号）与 rebuilt_months（各月 readings_rebuilt 重算条数）；
+### 生效前失败整体回滚、列表不留批次；提交后回读批次失败也仍返回 201 回执。
+POST {{base}}/api/corrections
+Content-Type: application/json
+
+{
+  "operator": "calibrator-cross",
+  "note": "一次更正跨 2026-11 / 2026-12 两个 UTC 月的风向偏角",
+  "items": [
+    {"station_id": "MG-XM", "hour": "2026-11-15T08:00:00Z", "offset_deg": 22},
+    {"station_id": "MG-XM", "hour": "2026-12-15T08:00:00Z", "offset_deg": 30}
+  ]
+}
+
+### 跨月更正后核对两个月分布（0°+22=22 -> bin1；0°+30=30 -> bin1）
+GET {{base}}/api/distributions/monthly?station_id=MG-XM&month=2026-11
+
+GET {{base}}/api/distributions/monthly?station_id=MG-XM&month=2026-12
+
+### 批次列表（直更成功批次为 applied；不应出现本次失败残留的 preparing）
+GET {{base}}/api/correction-batches?status=preparing
+
+### 旧两步流程的待处理批次仍可独立处理：先建 preparing
+POST {{base}}/api/correction-batches
+Content-Type: application/json
+
+{
+  "operator": "calibrator-wang",
+  "note": "两步流程跨月批次（含旧入口故障残留的同构批次）",
+  "items": [
+    {"station_id": "MG-XM", "hour": "2026-11-16T08:00:00Z", "offset_deg": -5},
+    {"station_id": "MG-XM", "hour": "2026-12-16T08:00:00Z", "offset_deg": -15}
+  ]
+}
+
+### 然后把上一步返回的 CB-xxxxxxxxxxxx 填入并应用 / 或 abort
+POST {{base}}/api/correction-batches/CB-xxxxxxxxxxxx/apply
+
+POST {{base}}/api/correction-batches/CB-xxxxxxxxxxxx/abort
+Content-Type: application/json
+
+{ "reason": "校准凭证不足，更正失败" }
